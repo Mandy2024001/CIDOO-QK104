@@ -25,8 +25,8 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 extern keymap_config_t keymap_config;
 
-static uint8_t real_mods = 0;
-static uint8_t weak_mods = 0;
+uint8_t real_mods = 0;
+uint8_t weak_mods = 0;
 #ifdef KEY_OVERRIDE_ENABLE
 static uint8_t weak_override_mods = 0;
 static uint8_t suppressed_mods    = 0;
@@ -34,7 +34,14 @@ static uint8_t suppressed_mods    = 0;
 
 // TODO: pointer variable is not needed
 // report_keyboard_t keyboard_report = {};
+
+#ifdef ES_INCLUDE_INFO_CONFIG_FILE
+report_keyboard_t test_00000_report_keyboard;
+report_keyboard_t *keyboard_report = &test_00000_report_keyboard;
+#else
 report_keyboard_t *keyboard_report = &(report_keyboard_t){};
+#endif
+
 #ifdef NKRO_ENABLE
 report_nkro_t *nkro_report = &(report_nkro_t){};
 #endif
@@ -317,15 +324,27 @@ void send_nkro_report(void) {
  * FIXME: needs doc
  */
 void send_keyboard_report(void) {
-#ifdef NKRO_ENABLE
-    if (keyboard_protocol && keymap_config.nkro) {
-        send_nkro_report();
-    } else {
-        send_6kro_report();
-    }
-#else
-    send_6kro_report();
-#endif
+    #ifdef ES_QMK_STANDARD_NKRO
+        #ifdef NKRO_ENABLE
+            if (keyboard_protocol && keymap_config.nkro) {
+                send_nkro_report();
+            } else {
+                send_6kro_report();
+            }
+        #else
+            #ifdef ES_INCLUDE_INFO_CONFIG_FILE
+            /*es_bp_set*/
+            #endif
+                
+            send_6kro_report();
+        #endif
+    #else
+        if (keymap_config.User_Send_Type && keyboard_protocol && keymap_config.nkro) {
+            User_send_nkro_report();
+        } else {
+            User_send_6kro_report();
+        }
+    #endif
 }
 
 /** \brief Get mods
@@ -341,6 +360,9 @@ uint8_t get_mods(void) {
  */
 void add_mods(uint8_t mods) {
     real_mods |= mods;
+    #ifndef ES_QMK_STANDARD_NKRO
+        keymap_config.User_Send_Type = false;
+    #endif
 }
 /** \brief del mods
  *
@@ -348,6 +370,9 @@ void add_mods(uint8_t mods) {
  */
 void del_mods(uint8_t mods) {
     real_mods &= ~mods;
+    #ifndef ES_QMK_STANDARD_NKRO
+        keymap_config.User_Send_Type = false;
+    #endif
 }
 /** \brief set mods
  *
@@ -557,4 +582,44 @@ void neutralize_flashing_modifiers(uint8_t active_mods) {
         }
     }
 }
+
+
 #endif
+
+//-------------------------------------------------------------------------
+
+void User_Send_Key(uint8_t Code, bool Status) {
+#ifdef ES_QMK_STANDARD_NKRO
+    /* GK70£ºÍ¬ qmk_firmware2 */
+    if (keymap_config.nkro) {
+        if (Status) {
+            if (IS_BASIC_KEYCODE(Code)) {
+                nkro_report->bits[Code >> 3] |= 1 << (Code & 7);
+            } else if (IS_MODIFIER_KEYCODE(Code)) {
+                add_mods(MOD_BIT(Code));
+            }
+        } else {
+            if (IS_BASIC_KEYCODE(Code)) {
+                nkro_report->bits[Code >> 3] &= ~(1 << (Code & 7));
+            } else if (IS_MODIFIER_KEYCODE(Code)) {
+                del_mods(MOD_BIT(Code));
+            }
+        }
+        send_nkro_report();
+    } else {
+        if (Status) {
+            add_key_byte(keyboard_report, Code);
+        } else {
+            del_key_byte(keyboard_report, Code);
+        }
+        send_6kro_report();
+    }
+#else
+    if (Status) {
+        register_code(Code);
+    } else {
+        unregister_code(Code);
+    }
+#endif
+}
+//-------------------------------------------------------------------------

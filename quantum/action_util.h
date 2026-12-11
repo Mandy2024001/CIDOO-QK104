@@ -21,15 +21,40 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include "report.h"
 #include "modifiers.h"
 
+extern uint8_t real_mods;
+extern uint8_t weak_mods;
+
+extern report_keyboard_t user_last_6kro_report;
+extern report_nkro_t     user_last_nkro_report;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef union {
+    uint8_t raw;
+    struct {
+        bool left_ctrl : 1;
+        bool left_shift : 1;
+        bool left_alt : 1;
+        bool left_gui : 1;
+        bool right_ctrl : 1;
+        bool right_shift : 1;
+        bool right_alt : 1;
+        bool right_gui : 1;
+    };
+} PACKED mod_t;
+_Static_assert(sizeof(mod_t) == sizeof(uint8_t), "Invalid size for 'mod_t'");
 
 extern report_keyboard_t *keyboard_report;
 #ifdef NKRO_ENABLE
 extern report_nkro_t *nkro_report;
 #endif
 
+void send_6kro_report(void);
+#ifdef NKRO_ENABLE
+void send_nkro_report(void);
+#endif
 void send_keyboard_report(void);
 
 /* key */
@@ -121,3 +146,9 @@ void neutralize_flashing_modifiers(uint8_t active_mods);
 #ifdef __cplusplus
 }
 #endif
+
+//---------------------
+void User_send_6kro_report(void);
+void User_send_nkro_report(void);
+void User_Clear_Board(void);
+void User_Send_Key(uint8_t Code, bool Status);

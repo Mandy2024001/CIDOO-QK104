@@ -32,6 +32,9 @@
 #include "timer.h"
 #include "wait.h"
 #include "version.h" // for QMK_BUILDDATE used in EEPROM magic
+#include <string.h>
+#include "../lib/rdr_lib/rdr_common.h"
+//#include "User_Infomation_Define.h"
 
 #if defined(AUDIO_ENABLE)
 #    include "audio.h"
@@ -55,6 +58,10 @@
 
 #if defined(LED_MATRIX_ENABLE)
 #    include "led_matrix.h"
+#endif
+
+#ifndef VIA_DYNAMIC_KEYMAP_PROTECTED_POSITION // 不修改FN按键
+#    define VIA_DYNAMIC_KEYMAP_PROTECTED_POSITION(row, column) false
 #endif
 
 // Can be called in an overriding via_init_kb() to test if keyboard level code usage of
@@ -180,7 +187,11 @@ bool process_record_via(uint16_t keycode, keyrecord_t *record) {
     if (record->event.pressed) {
         if (keycode >= QK_MACRO && keycode <= QK_MACRO_MAX) {
             uint8_t id = keycode - QK_MACRO;
+        #ifdef MACRO_ASYNC_PLAY_ENABLE
+            user_macro_send(id);
+        #else
             dynamic_keymap_macro_send(id);
+         #endif
             return false;
         }
     }
@@ -241,10 +252,28 @@ __attribute__((weak)) void via_custom_value_command(uint8_t *data, uint8_t lengt
 #endif // RGBLIGHT_ENABLE
 
 #if defined(RGB_MATRIX_ENABLE)
-    if (*channel_id == id_qmk_rgb_matrix_channel) {
+    if (*channel_id == id_qmk_rgb_matrix_channel) {      //VIA 修改 背光
         via_qmk_rgb_matrix_command(data, length);
         return;
     }
+#if LOGO_LED_ENABLE
+    else if (*channel_id == id_qmk_rgblight_channel) {   //用户自定义 VIA 修改 LOGO灯 占用 backlight接口
+        User_Via_Qmk_Logo_Command(data, length);
+        return;
+    }
+#endif
+#if SIDE_LED_ENABLE
+    else if (*channel_id == id_qmk_audio_channel) {      //用户自定义 VIA 修改 SIDE灯 占用 rgblight接口
+        User_Via_Qmk_Side_Command(data, length);
+        return;
+    }
+#endif
+#if LATTICE_LED_ENABLE
+    else if (*channel_id == id_qmk_lattice_channel) {    //用户自定义 VIA 修改 LATTICE灯
+        User_Via_Qmk_Lattice_Command(data, length);
+        return;
+    }
+#endif
 #endif // RGB_MATRIX_ENABLE
 
 #if defined(LED_MATRIX_ENABLE)
@@ -275,6 +304,234 @@ __attribute__((weak)) void via_custom_value_command(uint8_t *data, uint8_t lengt
 __attribute__((weak)) bool via_command_kb(uint8_t *data, uint8_t length) {
     return false;
 }
+
+#if defined(VIA_ALL_SYNC_ENABLE)
+#define VIA_ALL_SYNC_PROTOCOL_MAJOR 1
+#define VIA_ALL_SYNC_PROTOCOL_MINOR 0
+#define VIA_ALL_SYNC_PACKET_HEADER_SIZE 5
+#define VIA_ALL_SYNC_LEDS_PER_PACKET ((32 - VIA_ALL_SYNC_PACKET_HEADER_SIZE) / 3)
+
+#ifndef VIA_ALL_SYNC_LED_COUNT
+    #define VIA_ALL_SYNC_LED_COUNT RGB_MATRIX_LED_COUNT
+#endif
+
+#if VIA_ALL_SYNC_LED_COUNT > RGB_MATRIX_LED_COUNT
+    #error "VIA_ALL_SYNC_LED_COUNT cannot exceed RGB_MATRIX_LED_COUNT"
+#endif
+
+enum via_all_sync_status {
+    via_all_sync_ok = 0,
+    via_all_sync_error_disabled,
+    via_all_sync_error_frame_id,
+    via_all_sync_error_incomplete_frame,
+    via_all_sync_error_range,
+    via_all_sync_error_packet,
+};
+
+static RGB     via_all_sync_frame[VIA_ALL_SYNC_LED_COUNT];
+static RGB     via_all_sync_display_frame[VIA_ALL_SYNC_LED_COUNT];
+static uint8_t via_all_sync_received[(VIA_ALL_SYNC_LED_COUNT + 7) / 8];
+static uint8_t via_all_sync_frame_id;
+static uint8_t via_all_sync_saved_mode;
+static bool    via_all_sync_frame_started;
+static bool    via_all_sync_frame_pending;
+static bool    via_all_sync_enabled;
+static bool    via_all_sync_saved_enabled;
+
+bool via_all_sync_is_enabled(void) {
+    return via_all_sync_enabled;
+}
+
+static void via_all_sync_reset_frame(uint8_t frame_id) {
+    memset(via_all_sync_received, 0, sizeof(via_all_sync_received));
+    via_all_sync_frame_id      = frame_id;
+    via_all_sync_frame_started = true;
+}
+
+static void via_all_sync_ensure_stream_mode(void) {
+    if (!rgb_matrix_is_enabled()) {
+        rgb_matrix_enable_noeeprom();
+    }
+    if (rgb_matrix_get_mode() != RGB_MATRIX_SIGNALRGB) {
+        rgb_matrix_mode_noeeprom(RGB_MATRIX_SIGNALRGB);
+    }
+}
+
+static void via_all_sync_set_enabled(bool enabled) {
+    if (enabled == via_all_sync_enabled) {
+        return;
+    }
+
+    if (enabled) {
+        via_all_sync_saved_enabled = rgb_matrix_is_enabled();
+        via_all_sync_saved_mode    = rgb_matrix_get_mode();
+        via_all_sync_enabled       = true;
+        via_all_sync_frame_started = false;
+        via_all_sync_frame_pending = true;
+        via_all_sync_ensure_stream_mode();
+        memset(via_all_sync_display_frame, 0, sizeof(via_all_sync_display_frame));
+    } else {
+        via_all_sync_enabled       = false;
+        via_all_sync_frame_started = false;
+        via_all_sync_frame_pending = false;
+
+        rgb_matrix_enable_noeeprom();
+        rgb_matrix_mode_noeeprom(via_all_sync_saved_mode);
+        if (!via_all_sync_saved_enabled) {
+            rgb_matrix_disable_noeeprom();
+        }
+    }
+}
+
+static uint8_t via_all_sync_stream_leds(const uint8_t *data, uint8_t length) {
+    if (!via_all_sync_enabled) {
+        return via_all_sync_error_disabled;
+    }
+    if (length < VIA_ALL_SYNC_PACKET_HEADER_SIZE) {
+        return via_all_sync_error_packet;
+    }
+
+    const uint8_t  frame_id  = data[1];
+    const uint16_t led_start = ((uint16_t)data[2] << 8) | data[3];
+    const uint8_t  led_count = data[4];
+
+    if (led_count == 0 || led_count > VIA_ALL_SYNC_LEDS_PER_PACKET || length < (uint8_t)(VIA_ALL_SYNC_PACKET_HEADER_SIZE + (led_count * 3))) {
+        return via_all_sync_error_packet;
+    }
+    if (led_start >= VIA_ALL_SYNC_LED_COUNT || (uint16_t)(led_start + led_count) > VIA_ALL_SYNC_LED_COUNT) {
+        return via_all_sync_error_range;
+    }
+
+    if (!via_all_sync_frame_started || frame_id != via_all_sync_frame_id) {
+        via_all_sync_reset_frame(frame_id);
+    }
+
+    for (uint8_t i = 0; i < led_count; i++) {
+        const uint16_t led_index = led_start + i;
+        const uint8_t  offset    = VIA_ALL_SYNC_PACKET_HEADER_SIZE + (i * 3);
+        via_all_sync_frame[led_index] = (RGB){data[offset], data[offset + 1], data[offset + 2]};
+        via_all_sync_received[led_index / 8] |= (uint8_t)(1U << (led_index % 8));
+    }
+
+    return via_all_sync_ok;
+}
+
+static uint8_t via_all_sync_commit_frame(uint8_t frame_id) {
+    if (!via_all_sync_enabled) {
+        return via_all_sync_error_disabled;
+    }
+    if (!via_all_sync_frame_started || frame_id != via_all_sync_frame_id) {
+        return via_all_sync_error_frame_id;
+    }
+
+    for (uint16_t i = 0; i < VIA_ALL_SYNC_LED_COUNT; i++) {
+        if ((via_all_sync_received[i / 8] & (1U << (i % 8))) == 0) {
+            return via_all_sync_error_incomplete_frame;
+        }
+    }
+
+    // Keep the Raw HID receive path short. RGB conversion is intentionally
+    // deferred to the normal matrix render phase so COMMIT can be acknowledged
+    // before another burst of stream packets reaches the USB OUT queue.
+    memcpy(via_all_sync_display_frame, via_all_sync_frame, sizeof(via_all_sync_display_frame));
+    via_all_sync_frame_pending = true;
+    via_all_sync_frame_started = false;
+    return via_all_sync_ok;
+}
+
+void via_all_sync_apply_pending_frame(void) {
+    if (!via_all_sync_enabled || !via_all_sync_frame_pending) {
+        return;
+    }
+
+    for (uint16_t i = 0; i < VIA_ALL_SYNC_LED_COUNT; i++) {
+        rgb_matrix_set_color(i, via_all_sync_display_frame[i].r, via_all_sync_display_frame[i].g, via_all_sync_display_frame[i].b);
+    }
+    via_all_sync_frame_pending = false;
+}
+
+#endif
+
+#if defined(VIA_SIGNALRGB_ENABLE)
+uint8_t packet[32];
+void get_qmk_version(void) //Grab the QMK Version
+{
+    packet[0] = id_signalrgb_qmk_version;
+    packet[1] = QMK_VERSION_BYTE_1;
+    packet[2] = QMK_VERSION_BYTE_2;
+    packet[3] = QMK_VERSION_BYTE_3;
+
+    raw_hid_send(packet, 32);
+}
+void get_signalrgb_protocol_version(void) //Grab what version of the SignalRGB protocol a keyboard is running
+{
+    packet[0] = id_signalrgb_protocol_version;
+    packet[1] = PROTOCOL_VERSION_BYTE_1;
+    packet[2] = PROTOCOL_VERSION_BYTE_2;
+    packet[3] = PROTOCOL_VERSION_BYTE_3;
+
+    raw_hid_send(packet, 32);
+}
+void get_unique_identifier(void) //Grab the unique identifier for each specific model of keyboard.
+{
+    packet[0] = id_signalrgb_unique_identifier;
+    packet[1] = DEVICE_UNIQUE_IDENTIFIER_BYTE_1;
+    packet[2] = DEVICE_UNIQUE_IDENTIFIER_BYTE_2;
+    packet[3] = DEVICE_UNIQUE_IDENTIFIER_BYTE_3;
+
+    raw_hid_send(packet, 32);
+}
+void led_streaming(uint8_t *data) //Stream data from HID Packets to Keyboard.
+{
+    if (Keyboard_Info.Led_On_Off == INIT_LED_ON) {
+        uint8_t index = data[1];
+        uint8_t numberofleds = data[2];
+
+        if (RGB_MATRIX_SIGNALRGB != rgb_matrix_get_mode()) {
+            rgb_matrix_mode_noeeprom(RGB_MATRIX_SIGNALRGB); //Set RGB Matrix to SignalRGB Compatible Mode
+        }
+
+        if (numberofleds >= 10)
+        {
+            packet[1] = DEVICE_ERROR_LEDS;
+            raw_hid_send(packet,32);
+            return;
+        }
+
+        for (uint8_t i = 0; i < numberofleds; i++)
+        {
+            uint8_t offset = (i * 3) + 3;
+            uint8_t  r = data[offset];
+            uint8_t  g = data[offset + 1];
+            uint8_t  b = data[offset + 2];
+            rgb_matrix_set_color(index + i, r, g, b);
+        }
+    }
+}
+void signalrgb_mode_enable(void)
+{
+    rgb_matrix_mode_noeeprom(RGB_MATRIX_SIGNALRGB); //Set RGB Matrix to SignalRGB Compatible Mode
+}
+void signalrgb_mode_disable(void)
+{
+    rgb_matrix_reload_from_eeprom(); //Reloading last effect from eeprom
+}
+void get_total_leds(void)//Grab total number of leds that a board has.
+{
+    packet[0] = id_signalrgb_get_total_leds;
+    packet[1] = RGB_MATRIX_LED_COUNT;
+
+    raw_hid_send(packet, 32);
+}
+void get_firmware_type(void) //Grab which fork of qmk a board is running.
+{
+    packet[0] = id_signalrgb_get_firmware_type;
+    packet[1] = FIRMWARE_TYPE_BYTE;
+
+    raw_hid_send(packet, 32);
+}
+
+#endif
 
 void raw_hid_receive(uint8_t *data, uint8_t length) {
     uint8_t *command_id   = &(data[0]);
@@ -374,6 +631,9 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
             break;
         }
         case id_dynamic_keymap_set_keycode: {
+            if (VIA_DYNAMIC_KEYMAP_PROTECTED_POSITION(command_data[1], command_data[2])) {
+                break;
+            }
             dynamic_keymap_set_keycode(command_data[0], command_data[1], command_data[2], (command_data[3] << 8) | command_data[4]);
             break;
         }
@@ -387,13 +647,13 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
             via_custom_value_command(data, length);
             break;
         }
-#ifdef VIA_EEPROM_ALLOW_RESET
+    #ifdef VIA_EEPROM_ALLOW_RESET
         case id_eeprom_reset: {
             via_eeprom_set_valid(false);
             eeconfig_init_via();
             break;
         }
-#endif
+    #endif
         case id_dynamic_keymap_macro_get_count: {
             command_data[0] = dynamic_keymap_macro_get_count();
             break;
@@ -436,7 +696,7 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
             dynamic_keymap_set_buffer(offset, size, &command_data[3]);
             break;
         }
-#ifdef ENCODER_MAP_ENABLE
+    #ifdef ENCODER_MAP_ENABLE
         case id_dynamic_keymap_get_encoder: {
             uint16_t keycode = dynamic_keymap_get_encoder(command_data[0], command_data[1], command_data[2] != 0);
             command_data[3]  = keycode >> 8;
@@ -447,7 +707,136 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
             dynamic_keymap_set_encoder(command_data[0], command_data[1], command_data[2] != 0, (command_data[3] << 8) | command_data[4]);
             break;
         }
+    #endif
+#if defined(VIA_SIGNALRGB_ENABLE)
+        case id_signalrgb_qmk_version: {
+            get_qmk_version();
+        } break;
+        case id_signalrgb_protocol_version: {
+            get_signalrgb_protocol_version();
+        } break;
+        case id_signalrgb_unique_identifier: {
+            get_unique_identifier();
+        } break;
+        case id_signalrgb_stream_leds: {
+            led_streaming(data);
+        } break;
+        case id_signalrgb_effect_enable: {
+            signalrgb_mode_enable();
+        } break;
+        case id_signalrgb_effect_disable: {
+            signalrgb_mode_disable();
+        } break;
+        case id_signalrgb_get_total_leds: {
+            get_total_leds();
+        } break;
+        case id_signalrgb_get_firmware_type: {
+            get_firmware_type();
+        } break;
 #endif
+        case id_get_battery_level: {
+            command_data[0] = Keyboard_Info.Batt_Number;
+            command_data[1] = Get_Battery_Status();
+            break;
+        }
+        case id_get_device_version: {
+            uint16_t value  = DEVICE_VER;           // 高位在前
+            command_data[0] = (value >> 8) & 0xFF;  // 高 8 位
+            command_data[1] = value & 0xFF;         // 低 8 位
+            break;
+        }
+#if defined(VIA_GET_HOUR_TYPE_ENABLE) // VIA_GET_HOUR_TYPE_ENABLE
+        case id_get_hour_type: {
+            command_data[0] = Keyboard_Info.User_Info_Hour_Type;
+            break;
+        }
+#endif
+#if defined(VIA_SET_HOUR_TYPE_ENABLE) // VIA_SET_HOUR_TYPE_ENABLE
+        case id_set_hour_type: {
+            if (command_data[0] > 1) {
+                break;
+            }
+            Receive_Hour_Type(command_data[0]);
+            break;
+        }
+#endif
+#if defined(VIA_GET_LCD_GIF_COUNT_ENABLE) // VIA_GET_LCD_GIF_COUNT_ENABLE
+        case id_get_lcd_gif_count: {
+            command_data[0] = Keyboard_Info.User_Info_Lcd_Gif;
+            break;
+        }
+#endif
+#if defined(VIA_SET_LCD_GIF_COUNT_ENABLE) // VIA_SET_LCD_GIF_COUNT_ENABLE
+        case id_set_lcd_gif_count: {
+            if (command_data[0] > 2) {
+                break;
+            }
+            Lcd_GIF_USB_Change(command_data[0]);
+            break;
+        }
+#endif
+#if defined(VIA_GET_LCD_MODE) // VIA_GET_LCD_MODE
+        case id_get_lcd_mode: {
+            command_data[0] = Keyboard_Info.User_Info_Lcd_Mode;
+            break;
+        }
+#endif
+#if defined(VIA_SET_LCD_MODE) // VIA_SET_LCD_MODE
+        case id_set_lcd_mode: {
+            if (command_data[0] > 2) {
+                break;
+            }
+            Lcd_Mode_USB_Change(command_data[0]);
+            break;
+        }
+#endif
+#if defined(VIA_ALL_SYNC_ENABLE)
+        case id_all_sync_get_info: {
+            command_data[0] = VIA_ALL_SYNC_PROTOCOL_MAJOR;
+            command_data[1] = VIA_ALL_SYNC_PROTOCOL_MINOR;
+            command_data[2] = (VIA_ALL_SYNC_LED_COUNT >> 8) & 0xFF;
+            command_data[3] = VIA_ALL_SYNC_LED_COUNT & 0xFF;
+            command_data[4] = VIA_ALL_SYNC_LEDS_PER_PACKET;
+            command_data[5] = via_all_sync_enabled;
+            break;
+        }
+        case id_all_sync_set_enabled: {
+            via_all_sync_set_enabled(command_data[0] != 0);
+            command_data[0] = via_all_sync_ok;
+            command_data[1] = via_all_sync_enabled;
+            break;
+        }
+        case id_all_sync_stream_leds: {
+            via_all_sync_stream_leds(data, length);
+            return;
+        }
+        case id_all_sync_commit_frame: {
+            const uint8_t frame_id = command_data[0];
+            command_data[0]        = via_all_sync_commit_frame(frame_id);
+            command_data[1]        = frame_id;
+            command_data[2]        = via_all_sync_enabled;
+            break;
+        }
+#endif
+
+#if defined(LCD_ENABLE)
+        case id_91683_cmd: {
+            if (data[1] == 0XE0) {
+                Lcd_Usb_Work_Init(0, 1);
+            } else if (data[1] == 0XE1) {
+                Lcd_Usb_Work_Init(data[8], 0);
+            } else if (data[1] == 0XE2) {
+                command_data[7] = Get_Lcd_Usb_Work_Status();
+            } else if (data[1] == 0XE3) {
+                Lcd_Work_Sync_GIF(command_data[7]);
+            }
+        } break;
+        case id_emi_test: {
+            Emi_Read_Data(data, length);
+            return;
+        }
+#endif
+
         default: {
             // The command ID is not known
             // Return the unhandled state
@@ -458,7 +847,10 @@ void raw_hid_receive(uint8_t *data, uint8_t length) {
 
     // Return the same buffer, optionally with values changed
     // (i.e. returning state to the host, or the unhandled state).
-    raw_hid_send(data, length);
+    // 2.4G配置VIA防止灯光卡死
+    if (Keyboard_Info.Key_Mode == QMK_USB_MODE) {
+        raw_hid_send(data, length);
+    }
 }
 
 #if defined(BACKLIGHT_ENABLE)
@@ -547,6 +939,21 @@ void via_qmk_backlight_save(void) {
 #        define RGBLIGHT_LIMIT_VAL 255
 #    endif
 
+static uint8_t eeconfig_update_logo_flg = 0;
+static uint16_t eeconfig_update_logo_Time = 0;
+
+uint8_t Get_Write_Logo_Flash(void) {
+    return eeconfig_update_logo_flg;
+}
+
+uint16_t Get_Write_Logo_Time(void) {
+    return eeconfig_update_logo_Time;
+}
+
+void Updata_Logo_Flash_Time(void) {
+    eeconfig_update_logo_Time = timer_read();
+}
+
 void via_qmk_rgblight_command(uint8_t *data, uint8_t length) {
     // data = [ command_id, channel_id, value_id, value_data ]
     uint8_t *command_id        = &(data[0]);
@@ -562,6 +969,12 @@ void via_qmk_rgblight_command(uint8_t *data, uint8_t length) {
             break;
         }
         case id_custom_save: {
+            if (eeconfig_update_logo_flg == 0) {
+                eeconfig_update_logo_flg = 1;
+                Updata_Logo_Flash_Time();
+            } else {
+                Updata_Logo_Flash_Time();
+            }
             via_qmk_rgblight_save();
             break;
         }
@@ -603,24 +1016,33 @@ void via_qmk_rgblight_set_value(uint8_t *data) {
     uint8_t *value_data = &(data[1]);
     switch (*value_id) {
         case id_qmk_rgblight_brightness: {
-            rgblight_sethsv_noeeprom(rgblight_get_hue(), rgblight_get_sat(), ((uint16_t)value_data[0] * RGBLIGHT_LIMIT_VAL) / UINT8_MAX);
+            // rgblight_sethsv_noeeprom(rgblight_get_hue(), rgblight_get_sat(), ((uint16_t)value_data[0] * RGBLIGHT_LIMIT_VAL) / UINT8_MAX);
+            rgblight_sethsv(rgblight_get_hue(), rgblight_get_sat(), ((uint16_t)value_data[0] * RGBLIGHT_LIMIT_VAL) / UINT8_MAX);
             break;
         }
         case id_qmk_rgblight_effect: {
+            // if (value_data[0] == 0) {
+            //     rgblight_disable_noeeprom();
+            // } else {
+            //     rgblight_enable_noeeprom();
+            //     rgblight_mode_noeeprom(value_data[0]);
+            // }
             if (value_data[0] == 0) {
-                rgblight_disable_noeeprom();
+                rgblight_disable();
             } else {
-                rgblight_enable_noeeprom();
-                rgblight_mode_noeeprom(value_data[0]);
+                rgblight_enable();
+                rgblight_mode(value_data[0]);
             }
             break;
         }
         case id_qmk_rgblight_effect_speed: {
-            rgblight_set_speed_noeeprom(value_data[0]);
+            // rgblight_set_speed_noeeprom(value_data[0]);
+            rgblight_set_speed(value_data[0]);
             break;
         }
         case id_qmk_rgblight_color: {
-            rgblight_sethsv_noeeprom(value_data[0], value_data[1], rgblight_get_val());
+            // rgblight_sethsv_noeeprom(value_data[0], value_data[1], rgblight_get_val());
+            rgblight_sethsv(value_data[0], value_data[1], rgblight_get_val());
             break;
         }
     }
@@ -633,11 +1055,25 @@ void via_qmk_rgblight_save(void) {
 #endif // QMK_RGBLIGHT_ENABLE
 
 #if defined(RGB_MATRIX_ENABLE)
+static uint8_t eeconfig_update_rgb_flg = 0;
+static uint16_t eeconfig_update_rgb_Time = 0;
+
+uint8_t Get_Write_Rgb_Flash(void) {
+    return eeconfig_update_rgb_flg;
+}
+
+uint16_t Get_Write_Rgb_Time(void) {
+    return eeconfig_update_rgb_Time;
+}
+
+void Updata_Rgb_Flash_Time(void) {
+    eeconfig_update_rgb_Time = timer_read();
+}
 
 void via_qmk_rgb_matrix_command(uint8_t *data, uint8_t length) {
     // data = [ command_id, channel_id, value_id, value_data ]
     uint8_t *command_id        = &(data[0]);
-    uint8_t *value_id_and_data = &(data[2]);
+    uint8_t *value_id_and_data = &(data[2]); // 从 data[2] 开始的一段连续内存的首地址
 
     switch (*command_id) {
         case id_custom_set_value: {
@@ -649,6 +1085,12 @@ void via_qmk_rgb_matrix_command(uint8_t *data, uint8_t length) {
             break;
         }
         case id_custom_save: {
+            if (eeconfig_update_rgb_flg == 0) {
+                eeconfig_update_rgb_flg = 1;
+                Updata_Rgb_Flash_Time();
+            } else {
+                Updata_Rgb_Flash_Time();
+            }
             via_qmk_rgb_matrix_save();
             break;
         }
@@ -691,24 +1133,33 @@ void via_qmk_rgb_matrix_set_value(uint8_t *data) {
     uint8_t *value_data = &(data[1]);
     switch (*value_id) {
         case id_qmk_rgb_matrix_brightness: {
-            rgb_matrix_sethsv_noeeprom(rgb_matrix_get_hue(), rgb_matrix_get_sat(), scale8(value_data[0], RGB_MATRIX_MAXIMUM_BRIGHTNESS));
+            // rgb_matrix_sethsv_noeeprom(rgb_matrix_get_hue(), rgb_matrix_get_sat(), User_scale8(value_data[0], RGB_MATRIX_MAXIMUM_BRIGHTNESS));
+            rgb_matrix_sethsv(rgb_matrix_get_hue(), rgb_matrix_get_sat(), User_scale8(value_data[0], RGB_MATRIX_MAXIMUM_BRIGHTNESS));
             break;
         }
         case id_qmk_rgb_matrix_effect: {
+            // if (value_data[0] == 0) {
+            //     rgb_matrix_disable_noeeprom();
+            // } else {
+            //     rgb_matrix_enable_noeeprom();
+            //     rgb_matrix_mode_noeeprom(value_data[0]);
+            // }
             if (value_data[0] == 0) {
-                rgb_matrix_disable_noeeprom();
+                rgb_matrix_disable();
             } else {
-                rgb_matrix_enable_noeeprom();
-                rgb_matrix_mode_noeeprom(value_data[0]);
+                rgb_matrix_enable();
+                rgb_matrix_mode(value_data[0]);
             }
             break;
         }
         case id_qmk_rgb_matrix_effect_speed: {
-            rgb_matrix_set_speed_noeeprom(value_data[0]);
+            // rgb_matrix_set_speed_noeeprom(value_data[0]);
+            rgb_matrix_set_speed(value_data[0]);
             break;
         }
         case id_qmk_rgb_matrix_color: {
-            rgb_matrix_sethsv_noeeprom(value_data[0], value_data[1], rgb_matrix_get_val());
+            // rgb_matrix_sethsv_noeeprom(value_data[0], value_data[1], rgb_matrix_get_val());
+            rgb_matrix_sethsv(value_data[0], value_data[1], rgb_matrix_get_val());
             break;
         }
     }
@@ -774,7 +1225,7 @@ void via_qmk_led_matrix_set_value(uint8_t *data) {
     uint8_t *value_data = &(data[1]);
     switch (*value_id) {
         case id_qmk_led_matrix_brightness: {
-            led_matrix_set_val_noeeprom(scale8(value_data[0], LED_MATRIX_MAXIMUM_BRIGHTNESS));
+            led_matrix_set_val_noeeprom(User_scale8(value_data[0], LED_MATRIX_MAXIMUM_BRIGHTNESS));
             break;
         }
         case id_qmk_led_matrix_effect: {
@@ -803,6 +1254,21 @@ void via_qmk_led_matrix_save(void) {
 
 extern audio_config_t audio_config;
 
+static uint8_t eeconfig_update_side_flg = 0;
+static uint16_t eeconfig_update_side_Time = 0;
+
+uint8_t Get_Write_Side_Flash(void) {
+    return eeconfig_update_side_flg;
+}
+
+uint16_t Get_Write_Side_Time(void) {
+    return eeconfig_update_side_Time;
+}
+
+void Updata_Side_Flash_Time(void) {
+    eeconfig_update_side_Time = timer_read();
+}
+
 void via_qmk_audio_command(uint8_t *data, uint8_t length) {
     // data = [ command_id, channel_id, value_id, value_data ]
     uint8_t *command_id        = &(data[0]);
@@ -818,6 +1284,12 @@ void via_qmk_audio_command(uint8_t *data, uint8_t length) {
             break;
         }
         case id_custom_save: {
+            if (eeconfig_update_side_flg == 0) {
+                eeconfig_update_side_flg = 1;
+                Updata_Side_Flash_Time();
+            } else {
+                Updata_Side_Flash_Time();
+            }
             via_qmk_audio_save();
             break;
         }

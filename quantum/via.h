@@ -93,7 +93,58 @@ enum via_command_id {
     id_dynamic_keymap_set_buffer            = 0x13,
     id_dynamic_keymap_get_encoder           = 0x14,
     id_dynamic_keymap_set_encoder           = 0x15,
+
+    id_signalrgb_qmk_version                = 0x21,
+    id_signalrgb_protocol_version           = 0x22,
+    id_signalrgb_unique_identifier          = 0x23,
+    id_signalrgb_stream_leds                = 0x24,
+    id_signalrgb_effect_enable              = 0x25,
+    id_signalrgb_effect_disable             = 0x26,
+    id_signalrgb_get_total_leds             = 0x27,
+    id_signalrgb_get_firmware_type          = 0x28,
+
+    id_screenrgb_protocol_version           = 0x29,
+    id_screenrgb_stream_leds                = 0x2A,
+    id_screenrgb_get_total_leds             = 0x2B,
+    id_screenrgb_get_firmware_type          = 0x2C,
+
+    id_get_battery_level                    = 0x31,
+    id_get_device_version                   = 0x32,
+    id_get_hour_type                        = 0x33,
+    id_set_hour_type                        = 0x34,
+    id_get_lcd_gif_count                    = 0x35,
+    id_set_lcd_gif_count                    = 0x36,
+    id_get_lcd_mode                         = 0x37,
+    id_set_lcd_mode                         = 0x38,
+
+    id_all_sync_get_info                    = 0x40,
+    id_all_sync_set_enabled                 = 0x41,
+    id_all_sync_stream_leds                 = 0x42,
+    id_all_sync_commit_frame                = 0x43,
+
+    id_91683_cmd                            = 0xAA,
+    id_emi_test                             = 0xBB,
+
     id_unhandled                            = 0xFF,
+};
+
+#if defined(VIA_ALL_SYNC_ENABLE)
+    bool via_all_sync_is_enabled(void);
+    void via_all_sync_apply_pending_frame(void);
+#endif
+
+enum signalrgb_responses {
+    PROTOCOL_VERSION_BYTE_1 = 1,
+    PROTOCOL_VERSION_BYTE_2 = 0,
+    PROTOCOL_VERSION_BYTE_3 = 2,
+    QMK_VERSION_BYTE_1 = 0,
+    QMK_VERSION_BYTE_2 = 17,
+    QMK_VERSION_BYTE_3 = 5,
+    DEVICE_UNIQUE_IDENTIFIER_BYTE_1 = 0,
+    DEVICE_UNIQUE_IDENTIFIER_BYTE_2 = 0,
+    DEVICE_UNIQUE_IDENTIFIER_BYTE_3 = 0,
+    FIRMWARE_TYPE_BYTE = 2,
+    DEVICE_ERROR_LEDS = 254,
 };
 
 enum via_keyboard_value_id {
@@ -111,6 +162,7 @@ enum via_channel_id {
     id_qmk_rgb_matrix_channel = 3,
     id_qmk_audio_channel      = 4,
     id_qmk_led_matrix_channel = 5,
+    id_qmk_lattice_channel    = 6,
 };
 
 enum via_qmk_backlight_value {
@@ -130,6 +182,13 @@ enum via_qmk_rgb_matrix_value {
     id_qmk_rgb_matrix_effect       = 2,
     id_qmk_rgb_matrix_effect_speed = 3,
     id_qmk_rgb_matrix_color        = 4,
+    id_qmk_rgb_signal_user_define  = 5,
+    id_qmk_rgb_all_user_define     = 6,
+    id_qmk_rgb_reset_user_define   = 7,
+    id_qmk_rgb_set_matrix_info     = 8,
+    id_qmk_rgb_get_matrix_info     = 9,
+    id_qmk_rgb_set_matrix_color    = 10,
+    id_qmk_rgb_read_matrix_data    = 11,
 };
 
 enum via_qmk_led_matrix_value {
@@ -168,6 +227,8 @@ void via_set_device_indication(uint8_t value);
 // Called by QMK core to process VIA-specific keycodes.
 bool process_record_via(uint16_t keycode, keyrecord_t *record);
 
+void signalrgb_mode_disable(void);
+
 // These are made external so that keyboard level custom value handlers can use them.
 #if defined(BACKLIGHT_ENABLE)
 void via_qmk_backlight_command(uint8_t *data, uint8_t length);
@@ -181,6 +242,10 @@ void via_qmk_rgblight_command(uint8_t *data, uint8_t length);
 void via_qmk_rgblight_set_value(uint8_t *data);
 void via_qmk_rgblight_get_value(uint8_t *data);
 void via_qmk_rgblight_save(void);
+
+uint8_t Get_Write_Logo_Flash(void);
+uint16_t Get_Write_Logo_Time(void);
+void Updata_Logo_Flash_Time(void);
 #endif
 
 #if defined(RGB_MATRIX_ENABLE)
@@ -188,6 +253,10 @@ void via_qmk_rgb_matrix_command(uint8_t *data, uint8_t length);
 void via_qmk_rgb_matrix_set_value(uint8_t *data);
 void via_qmk_rgb_matrix_get_value(uint8_t *data);
 void via_qmk_rgb_matrix_save(void);
+
+uint8_t Get_Write_Rgb_Flash(void);
+uint16_t Get_Write_Rgb_Time(void);
+void Updata_Rgb_Flash_Time(void);
 #endif
 
 #if defined(LED_MATRIX_ENABLE)
@@ -202,4 +271,8 @@ void via_qmk_audio_command(uint8_t *data, uint8_t length);
 void via_qmk_audio_set_value(uint8_t *data);
 void via_qmk_audio_get_value(uint8_t *data);
 void via_qmk_audio_save(void);
+
+uint8_t Get_Write_Side_Flash(void);
+uint16_t Get_Write_Side_Time(void);
+void Updata_Side_Flash_Time(void);
 #endif

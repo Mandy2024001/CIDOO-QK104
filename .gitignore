@@ -46,6 +46,7 @@ quantum/version.h
 /keyboards/**/kb.c
 
 # Eclipse/PyCharm/Other IDE Settings
+.cursor/
 *.iml
 .browse.VC.db*
 .cproject
